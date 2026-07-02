@@ -1,160 +1,94 @@
-"""Preprocessing pipeline for the UCI Bike Sharing Dataset.
-
-The project uses hour.csv as the main time-series dataset. day.csv is kept as
-raw reference data because it has a different time granularity.
-"""
-
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
+from pathlib import Path
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-RAW_DIR = PROJECT_ROOT / "data" / "raw"
-PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
-SPLIT_DIR = PROJECT_ROOT / "data" / "splits"
+# 1. 设置项目中的数据路径
+project_dir = Path(__file__).resolve().parent.parent
+raw_file = project_dir / "data" / "raw" / "hour.csv"
+processed_dir = project_dir / "data" / "processed"
+split_dir = project_dir / "data" / "splits"
 
-LEAKAGE_COLUMNS = ["instant", "casual", "registered"]
-NORMALIZE_COLUMNS = ["temp", "atemp", "hum", "windspeed", "cnt"]
-
-
-def load_hour_data(raw_dir=RAW_DIR):
-    """Load the hourly bike sharing dataset."""
-    path = Path(raw_dir) / "hour.csv"
-    if not path.exists():
-        raise FileNotFoundError(f"Missing raw data file: {path}")
-    return pd.read_csv(path)
+processed_dir.mkdir(parents=True, exist_ok=True)
+split_dir.mkdir(parents=True, exist_ok=True)
 
 
-def _fill_missing_values(df):
-    result = df.copy()
-    numeric_columns = result.select_dtypes(include=[np.number]).columns
-    non_numeric_columns = [column for column in result.columns if column not in numeric_columns]
+# 2. 读取小时级共享单车数据
+df = pd.read_csv(raw_file)
 
-    for column in numeric_columns:
-        result[column] = result[column].fillna(result[column].median())
-
-    for column in non_numeric_columns:
-        mode = result[column].mode(dropna=True)
-        if not mode.empty:
-            result[column] = result[column].fillna(mode.iloc[0])
-
-    return result
+print("原始数据行列数：", df.shape)
+print("缺失值统计：")
+print(df.isnull().sum())
+print("重复行数量：", df.duplicated().sum())
 
 
-def _clip_iqr_outliers(df, columns):
-    result = df.copy()
-    for column in columns:
-        if column not in result.columns:
-            continue
-        q1 = result[column].quantile(0.25)
-        q3 = result[column].quantile(0.75)
-        iqr = q3 - q1
-        if pd.isna(iqr) or iqr == 0:
-            continue
-        lower = q1 - 1.5 * iqr
-        upper = q3 + 1.5 * iqr
-        result[column] = result[column].clip(lower=lower, upper=upper)
-    return result
+# 3. 去除重复值，并按照日期和小时排序
+df = df.drop_duplicates()
+df["dteday"] = pd.to_datetime(df["dteday"])
+df = df.sort_values(["dteday", "hr"])
 
 
-def clean_features(df):
-    """Clean missing values, clip numeric outliers, and remove leakage columns."""
-    result = df.copy()
-    result = result.drop_duplicates()
-
-    if "dteday" in result.columns:
-        result["dteday"] = pd.to_datetime(result["dteday"])
-        sort_columns = ["dteday"]
-        if "hr" in result.columns:
-            sort_columns.append("hr")
-        result = result.sort_values(sort_columns)
-
-    result = _fill_missing_values(result)
-    outlier_columns = [column for column in NORMALIZE_COLUMNS if column in result.columns]
-    result = _clip_iqr_outliers(result, outlier_columns)
-    result = result.drop(columns=[column for column in LEAKAGE_COLUMNS if column in result.columns])
-
-    return result
+# 4. 删除不适合作为特征的字段
+# instant 是编号；casual 和 registered 相加就是 cnt，预测 cnt 时会造成数据泄露。
+df = df.drop(columns=["instant", "casual", "registered"])
 
 
-def normalize_columns(df, columns):
-    """Apply min-max normalization to selected numeric columns."""
-    result = df.copy()
-    for column in columns:
-        if column not in result.columns:
-            continue
-        min_value = result[column].min()
-        max_value = result[column].max()
-        if pd.isna(min_value) or pd.isna(max_value) or max_value == min_value:
-            result[column] = 0.0
-        else:
-            result[column] = (result[column] - min_value) / (max_value - min_value)
-    return result
+# 5. 缺失值处理
+# 这个数据集本身基本没有缺失值，这里仍然写出处理流程，保证代码更完整。
+num_cols = ["temp", "atemp", "hum", "windspeed", "cnt"]
+cat_cols = ["season", "yr", "mnth", "hr", "holiday", "weekday", "workingday", "weathersit"]
+
+for col in num_cols:
+    df[col] = df[col].fillna(df[col].median())
+
+for col in cat_cols:
+    df[col] = df[col].fillna(df[col].mode()[0])
 
 
-def anonymize_dates(df):
-    """Replace real dates with a relative day index."""
-    result = df.copy()
-    result["dteday"] = pd.to_datetime(result["dteday"])
-    first_day = result["dteday"].min()
-    result["day_index"] = (result["dteday"] - first_day).dt.days
-    result = result.drop(columns=["dteday"])
-    return result
+# 6. 异常值处理
+# 使用 IQR 方法识别异常值。为了不误删真实高峰需求，这里采用截断而不是删除。
+for col in num_cols:
+    q1 = df[col].quantile(0.25)
+    q3 = df[col].quantile(0.75)
+    iqr = q3 - q1
+    lower = q1 - 1.5 * iqr
+    upper = q3 + 1.5 * iqr
+    df[col] = df[col].clip(lower, upper)
 
 
-def chronological_split(df, train_ratio=0.7, val_ratio=0.2):
-    """Split data in chronological order with a 7:2:1 default ratio."""
-    total = len(df)
-    train_end = int(total * train_ratio)
-    val_end = train_end + int(total * val_ratio)
-    train = df.iloc[:train_end].copy()
-    val = df.iloc[train_end:val_end].copy()
-    test = df.iloc[val_end:].copy()
-    return train, val, test
+# 7. 归一化处理
+# 将主要数值列缩放到 0-1 之间，方便后续建模使用。
+for col in num_cols:
+    min_value = df[col].min()
+    max_value = df[col].max()
+    df[col] = (df[col] - min_value) / (max_value - min_value)
 
 
-def preprocess(df):
-    """Run the complete preprocessing flow for the hourly dataset."""
-    cleaned = clean_features(df)
-    normalized = normalize_columns(cleaned, NORMALIZE_COLUMNS)
-    anonymized = anonymize_dates(normalized)
-    return anonymized
+# 8. 日期脱敏
+# 不直接保留真实日期，而是转换成从第一天开始计算的 day_index。
+first_day = df["dteday"].min()
+df["day_index"] = (df["dteday"] - first_day).dt.days
+df = df.drop(columns=["dteday"])
 
 
-def write_outputs(processed):
-    """Write cleaned data and chronological train/validation/test splits."""
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    SPLIT_DIR.mkdir(parents=True, exist_ok=True)
+# 9. 按照时间顺序划分训练集、验证集、测试集
+# 时序数据不要随机打乱，否则会破坏时间先后关系。
+train_end = int(np.floor(len(df) * 0.7))
+val_end = train_end + int(np.floor(len(df) * 0.2))
 
-    processed_path = PROCESSED_DIR / "hour_cleaned.csv"
-    processed.to_csv(processed_path, index=False)
-
-    train, val, test = chronological_split(processed)
-    split_paths = {
-        "train": SPLIT_DIR / "train.csv",
-        "val": SPLIT_DIR / "val.csv",
-        "test": SPLIT_DIR / "test.csv",
-    }
-
-    train.reset_index(drop=True).to_csv(split_paths["train"], index=False)
-    val.reset_index(drop=True).to_csv(split_paths["val"], index=False)
-    test.reset_index(drop=True).to_csv(split_paths["test"], index=False)
-
-    return processed_path, split_paths, (len(train), len(val), len(test))
+train_df = df.iloc[:train_end]
+val_df = df.iloc[train_end:val_end]
+test_df = df.iloc[val_end:]
 
 
-def main():
-    df = load_hour_data()
-    processed = preprocess(df)
-    processed_path, split_paths, split_sizes = write_outputs(processed)
+# 10. 保存处理后的数据
+df.to_csv(processed_dir / "hour_cleaned.csv", index=False)
+train_df.to_csv(split_dir / "train.csv", index=False)
+val_df.to_csv(split_dir / "val.csv", index=False)
+test_df.to_csv(split_dir / "test.csv", index=False)
 
-    print(f"Processed data: {processed_path}")
-    print(f"Train data: {split_paths['train']} ({split_sizes[0]} rows)")
-    print(f"Validation data: {split_paths['val']} ({split_sizes[1]} rows)")
-    print(f"Test data: {split_paths['test']} ({split_sizes[2]} rows)")
-
-
-if __name__ == "__main__":
-    main()
+print("处理后数据行列数：", df.shape)
+print("训练集行数：", len(train_df))
+print("验证集行数：", len(val_df))
+print("测试集行数：", len(test_df))
+print("数据预处理完成。")
